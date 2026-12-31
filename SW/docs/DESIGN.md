@@ -47,7 +47,7 @@ arms_ws/
     ├── arms_bringup/          # 최상위 런치 파일 및 설정
     ├── arms_video/            # 영상 소스 추상화 (v4l2_camera / gz_ros2_bridge)
     ├── arms_detection/        # 검출 노드 (HSV 후보 → ROI YOLO 검증 + KF 필터, Docker)
-    ├── arms_command/          # 조종 입력 → /arms/command (SITL 가상 조종기 / 실기체 ESP32+ADS1115+GPIO)
+    ├── arms_command/          # 조종 입력 → /arms/command (SITL 가상 조종기 / 실기체 ESP32-S3 USB CDC)
     ├── arms_sim/              # SITL 전용: 표적 심판(referee) + 튜닝/심판 콘솔(panel)
     ├── arms_control/          # 상태 머신 + PID + CRSF 출력 (C++/Python hybrid)
     │     ├── src/             #   C++: arms_control_node, crsf_output
@@ -63,7 +63,7 @@ arms_ws/
 ```mermaid
 graph TD
     GAZEBO["Gazebo Camera<br/>(SITL)"]
-    V4L2["/dev/video0<br/>(USB FPV Receiver)"]
+    V4L2["USB FPV capture<br/>(v4l by-id)"]
 
     subgraph arms_video ["arms_video"]
         VN_REAL["arms_video_node<br/>(v4l2_camera) 실기체"]
@@ -73,27 +73,25 @@ graph TD
     IMAGE(["/arms/image_raw"])
 
     subgraph arms_detection ["arms_detection"]
-        DN_FUSION["arms_detection_node<br/>(HSV 후보 → ROI YOLO 검증<br/>+ KF 필터, Docker)"]
+        DN_FUSION["arms_detection_node<br/>(HSV 후보 → ROI YOLO 검증<br/>+ KF 필터)"]
     end
 
     subgraph arms_command ["arms_command"]
         CMD_GUI["arms_command_node<br/>(가상 조종기, tkinter) SITL"]
-        CMD_JOY["arms_command_hw_node<br/>(ESP32 수신) 실기체"]
+        CMD_JOY["arms_command_hw_node<br/>(ESP32-S3 USB CDC) 실기체"]
     end
 
     subgraph arms_sim ["arms_sim (SITL 전용)"]
         PANEL["panel<br/>(튜닝/심판 콘솔)"]
-        REFEREE["referee<br/>(표적 비행)"]
+        REFEREE["referee<br/>(표적 비행 + /arms/hit)"]
     end
 
-    ADS1115["ADS1115 ADC<br/>(I2C 짐벌 4축)"]
-    SWGPIO["GPIO 스위치 4개"]
-    ESP32["ESP32 모듈<br/>(USB Serial → Jetson)"]
+    ESP32["ESP32-S3<br/>(짐벌 ADC + GPIO 스위치<br/>USB CDC → Jetson)"]
     JOY(["/arms/command"])
 
     DETECTIONS(["/arms/detections"])
     MISSION_STATE(["/arms/mission_state"])
-    CRSF_SERIAL(["CRSF serial<br/>/tmp/crsf_tx (SITL)<br/>/dev/ttyTHS1 (실기체)"])
+    CRSF_SERIAL(["CRSF serial<br/>/tmp/crsf_tx (SITL)<br/>/dev/ttyUSB0 @ 115200 (실기체)"])
 
     subgraph arms_control ["arms_control"]
         CN["arms_control_node (C++)<br/>State Machine + PID + CRSF output"]
@@ -104,15 +102,13 @@ graph TD
         UN["arms_ui_node"]
     end
 
-    FC_SITL["PX4 SITL<br/>(ACRO/Altitude, CH6)"]
-    FC_HW["Flight Controller<br/>(ELRS RX → ACRO/Altitude)"]
-    ELRS_TX["ELRS TX module<br/>(UART 400kbaud)"]
+    FC_SITL["PX4 SITL<br/>(ACRO/Stabilized, CH6)"]
+    FC_HW["Flight Controller<br/>(ELRS RX → ACRO/Stabilized)"]
+    ELRS_TX["ELRS TX module<br/>(USB-UART 115200)"]
 
     V4L2 -->|V4L2 capture| VN_REAL
     GAZEBO -->|gz topic| VN_SITL
-    ADS1115 -->|I2C| ESP32
-    SWGPIO --> ESP32
-    ESP32 -->|USB Serial| CMD_JOY
+    ESP32 -->|USB CDC| CMD_JOY
     CMD_JOY --> JOY
     CMD_GUI --> JOY
     VN_REAL --> IMAGE
@@ -138,27 +134,27 @@ graph TD
 | 노드                   | subscribe                                                                                    | publish                                                                                   |
 | ---------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `arms_video_node`      | —                                                                                            | `/arms/image_raw`                                                                         |
-| `arms_detection_node`  | `/arms/image_raw`                                                                            | `/arms/detections`<br/>(구독 있을 때만) `/arms/debug_image`·`/arms/hsv_debug_image`·`/arms/detector_status` |
+| `arms_detection_node`  | `/arms/image_raw` 또는 `/arms/image_raw/compressed`                                          | `/arms/detections`<br/>`/arms/detections_raw`<br/>(구독 있을 때만) `/arms/debug_image`·`/arms/hsv_debug_image`·`/arms/detector_status` |
 | `arms_command_node`    | —                                                                                            | `/arms/command` (가상 조종기, SITL)                                                       |
-| `arms_command_hw_node` | —                                                                                            | `/arms/command` (실기체 ESP32)                                                            |
+| `arms_command_hw_node` | —                                                                                            | `/arms/command` (실기체 ESP32-S3 USB CDC)                                                 |
 | `panel` (`arms_sim`)   | `/arms/mission_state`                                                                        | — (`ros2 param set` 으로 튜닝/심판 제어)                                                  |
-| `referee` (`arms_sim`) | — (ROS 구독 없음, gz 로만 동작)                                                              | — (gz set_pose 로 표적 비행)                                                              |
-| `arms_control_node`    | `/arms/detections`<br/>`/arms/command`                                                       | `/arms/mission_state`<br/>`/arms/control_debug`<br/>`/arms/debug_looming`<br/>CRSF serial |
+| `referee` (`arms_sim`) | `/arms/reset`                                                                                | `/arms/hit` (Gazebo 접촉). 표적 비행은 gz set_pose                                         |
+| `arms_control_node`    | `/arms/detections`<br/>`/arms/command`<br/>`/arms/hit`<br/>`/arms/reset`                     | `/arms/mission_state`<br/>`/arms/control_debug`<br/>`/arms/debug_looming`<br/>`/arms/crsf_rx`<br/>`/arms/crsf_tx`<br/>CRSF serial |
 | `sitl_bridge_node`     | CRSF serial (`/tmp/crsf_rx`)                                                                 | MAVLink RC_CHANNELS_OVERRIDE → PX4                                                        |
-| `arms_ui_node`         | `/arms/image_raw`<br/>`/arms/detections`<br/>`/arms/mission_state`<br/>`/arms/control_debug` | —                                                                                         |
+| `arms_ui_node`         | `/arms/image_raw`<br/>`/arms/detections`<br/>`/arms/mission_state`<br/>`/arms/control_debug`<br/>`/arms/command`<br/>`/arms/crsf_rx` | `/arms/ui_image` |
 
 ### 3.2 노드별 역할
 
 | 노드                   | 패키지           | 역할                                                                                                                                                                            | 실행 환경                     |
 | ---------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `arms_video_node`      | `arms_video`     | 영상 소스 추상화. 실기체는 v4l2_camera, SITL은 gz_ros2_bridge로 `/arms/image_raw` 발행                                                                                          | 호스트                        |
-| `arms_detection_node`  | `arms_detection` | HSV로 붉은 후보를 제안하고 ROI YOLO로 검증(+전체화면 fallback), KF로 평활한 단일 표적을 `/arms/detections`로 발행. **YOLO가 최종 판정자**(HSV 단독 발행 금지 → YOLO 없으면 검출 없음). GPU Docker | Docker (실기체/SITL) |
+| `arms_detection_node`  | `arms_detection` | HSV로 붉은 후보를 제안하고 ROI YOLO로 검증(+전체화면 fallback), KF로 평활한 단일 표적을 `/arms/detections`로 발행. **YOLO가 최종 판정자**(HSV 단독 발행 금지 → YOLO 없으면 검출 없음). 실기체는 GPU Docker, SITL 기본은 호스트 in-process | 실기체 Docker / SITL host |
 | `arms_command_node`    | `arms_command`   | **SITL 가상 조종기.** 드래그 스틱·KILL/ARM/MODE/LAUNCH 버튼으로 `/arms/command`(Joy) 발행. 실기체 물리 조종기의 SITL 쌍둥이 (발행자는 이 노드 하나뿐 → 레이스 방지)             | 호스트 (SITL)                 |
-| `arms_command_hw_node` | `arms_command`   | ESP32 모듈이 ADS1115(I2C 짐벌 4축) + GPIO 스위치를 읽어 USB Serial로 Jetson에 전달 → `sensor_msgs/Joy` `/arms/command` 발행. fake_mode 지원                                     | 호스트 (실기체)               |
+| `arms_command_hw_node` | `arms_command`   | ESP32-S3 가 짐벌 ADC 4축 + GPIO 스위치를 읽어 USB CDC 로 Jetson 에 전달 → `sensor_msgs/Joy` `/arms/command` 발행. 300 ms 무패킷이면 kill failsafe | 호스트 (실기체)               |
 | `panel`                | `arms_sim`       | **SITL 전용 튜닝/심판 콘솔.** PID·τ·PN 등 arms_control 파라미터 + 표적 고도/속도 등 referee 파라미터를 `ros2 param set` 으로 실시간 제어. 미션 상태 표시. 노드별로 묶은 그룹 UI | 호스트 (SITL)                 |
-| `referee`              | `arms_sim`       | **SITL 전용 표적.** 표적(풍선/드론)을 gz set_pose 로 비행시킨다. 미션 상태·제어에는 관여하지 않는 순수 시각 표적                                                                | 호스트 (SITL)                 |
+| `referee`              | `arms_sim`       | **SITL 전용 표적.** 표적을 gz set_pose 로 비행시키고, Gazebo 접촉 시 `/arms/hit` 을 발행한다. `hit_rtl_via_referee=true` 이면 control 이 RTL 로 간다 | 호스트 (SITL)                 |
 | `arms_control_node`    | `arms_control`   | 상태 머신 + PID 제어. `/arms/command`에서 조종 입력을 받아 auto/manual 모드 전환. CRSF 프레임을 시리얼로 직접 출력                                                              | 호스트                        |
-| `sitl_bridge_node`     | `arms_control`   | **SITL 전용.** 가상 시리얼(`/tmp/crsf_rx`)에서 CRSF 수신 → MAVLink `RC_CHANNELS_OVERRIDE` 50Hz → PX4. CH5=arm(레벨), CH6=flight mode(ACRO/Altitude)                             | 호스트 (SITL)                 |
+| `sitl_bridge_node`     | `arms_control`   | **SITL 전용.** 가상 시리얼(`/tmp/crsf_rx`)에서 CRSF 수신 → MAVLink `RC_CHANNELS_OVERRIDE` 50Hz → PX4. CH5=arm(레벨), CH6=flight mode(ACRO/Stabilized)                             | 호스트 (SITL)                 |
 | `arms_ui_node`         | `arms_ui`        | 카메라 영상에 바운딩박스·상태·오차값 오버레이해서 OpenCV 윈도우로 표시                                                                                                          | 호스트                        |
 
 ## 4. 상태 머신 (arms_control 내부)
@@ -168,15 +164,15 @@ graph TD
 | 상태       | 드론 동작                       | CRSF 출력                                                      | 서보 잠금장치              | UI 표시                   |
 | ---------- | ------------------------------- | -------------------------------------------------------------- | -------------------------- | ------------------------- |
 | **IDLE**   | 정지 대기                       | CH3=min, CH1/2=center, CH5=disarm                              | **OPEN**(진입 시)          | 회색 테두리               |
-| **SEARCH** | 타겟 탐색 중 (FC 미무장)        | CH3=min, CH5=disarm                                            | **LOCK**(IDLE→SEARCH 엣지) | 노란색, "Searching..."    |
-| **LOCK**   | 타겟 포착 확인 중 (잠금 타이머) | CH5=disarm (기본; 클램프 물린 채 대기)                         | LOCK 유지                  | 주황색 박스, "Locking..." |
+| **SEARCH** | 타겟 탐색 중                    | CH3=min, **CH5=arm** (현재 `auto_arm_states` 포함)             | **LOCK**(IDLE→SEARCH 엣지) | 노란색, "Searching..."    |
+| **LOCK**   | 타겟 포착 확인 중 (잠금 타이머) | CH3=min, **CH5=arm**                                           | LOCK 유지                  | 주황색 박스, "Locking..." |
 | **TRACK**  | 위치 보정 추적                  | **CH5=arm** + PID → CH1/2 + track_throttle → CH3               | **OPEN**(LOCK→TRACK 엣지)  | 빨간 박스, "LOCKED"       |
-| **FIRE**   | 추적 유지 + 페이로드 즉시 발사  | CH5=arm, PID 유지 (전용 fire 채널 없음; mission_state로 신호)  | OPEN 유지                  | 빨간 박스, "FIRED!"       |
-| **RTL**    | 귀환 및 착륙                    | CH5=arm (전용 land 채널 없음; 수동 Altitude 착륙 등 별도 경로) | OPEN 유지                  | "Returning..."            |
+| **FIRE**   | 추적 유지 + 페이로드 신호       | CH5=arm, PID 유지 (전용 fire 채널 없음; mission_state로 신호)  | OPEN 유지                  | 빨간 박스, "FIRED!"       |
+| **RTL**    | 조종사 인계 후 착륙             | CH5=arm, CH6=Stabilized, 스틱 패스스루 (전용 land 채널 없음)   | OPEN 유지                  | "Returning..."            |
 
-> **자동 모드 arm(CH5)은 상태머신 상태로 결정**(스위치와 분리). 기본은 **발사(TRACK)부터 무장**
-> (`control.auto_arm_states = [TRACK, FIRE, RTL]`). LOCK 은 클램프 물린 채 disarm 대기 →
-> TRACK(발사)에서 arm+서보 열림. SEARCH 등에서 미리 arm 하려면 목록만 수정. 수동 모드 CH5 는 arm 스위치.
+> **자동 모드 arm(CH5)은 상태머신 상태로 결정**(스위치와 분리). 현재 yaml 기본은
+> `control.auto_arm_states = [SEARCH, LOCK, TRACK, FIRE, RTL]` 이다. SEARCH/LOCK 에서
+> throttle 은 0 이고, TRACK 부터 PID·추력이 나간다. 수동 모드 CH5 는 arm 스위치.
 
 > **서보 잠금장치(발사 클램프)**: 발사 전 기체를 발사기에 고정하고 발사 순간에만 놓아준다.
 > 방아쇠(launch 버튼)가 아니라 **상태 전이 엣지**로 제어한다(SEARCH 중 방아쇠를 눌러도 안 풀림).
@@ -207,16 +203,17 @@ stateDiagram-v2
 
     IDLE --> SEARCH : auto 모드 + effective_arm(ARM 스위치 상승, 재토글 래치 해제)
 
-    SEARCH --> LOCK : 연속 감지 >= lock_duration_sec<br/>(confidence > threshold)
+    SEARCH --> LOCK : 연속 감지 >= lock_duration_sec<br/>(confidence > threshold, 현재 1.0 s)
     LOCK --> SEARCH : 타겟 소실 detection_timeout_sec
 
-    LOCK --> TRACK : joy buttons[3] launch<br/>(또는 sitl_auto_launch 타이머)
+    LOCK --> TRACK : joy buttons[3] launch<br/>(SITL 은 sitl_auto_launch 타이머)
     TRACK --> SEARCH : 타겟 소실
 
-    TRACK --> FIRE : 비전 looming τ < tau_fire_sec + 정렬<br/>(유일한 경로 — 심판은 전이시키지 않음)
+    TRACK --> FIRE : looming_fire_enabled 이고<br/>비전 looming τ < tau_fire_sec + 정렬
+    TRACK --> RTL : SITL hit_rtl_via_referee 이고 /arms/hit
     FIRE --> RTL : 페이로드 트리거 즉시 (mission_state 신호)
 
-    RTL --> IDLE : 착륙 완료
+    RTL --> IDLE : ARM 스위치 OFF
 ```
 
 ### 4.4 전이 조건 파라미터
@@ -224,9 +221,9 @@ stateDiagram-v2
 ```yaml
 # arms_control/config/control_params.yaml
 mission:
-  detection_confidence_threshold: 0.32
+  detection_confidence_threshold: 0.32   # 실기체 hw_overrides 는 0.25
   detection_timeout_sec: 1.0
-  lock_duration_sec: 0.3
+  lock_duration_sec: 1.0
   tau_fire_sec: 0.3 # 비전 looming: 충돌까지 시간(τ) 임계 [s] → FIRE
   fire_align_tol: 0.2 # FIRE 정렬 허용오차
   loom_s_min: 0.1 # FIRE 최소 bbox 크기(정규화)
@@ -234,7 +231,12 @@ mission:
   loom_rate_alpha: 0.3
   sitl_auto_launch: true # SITL 만. 실기체는 hw_overrides.yaml 이 false 로 덮어씀
   auto_launch_delay_sec: 0.5
+  hit_rtl_via_referee: true      # SITL. 실기체는 false
+  looming_fire_enabled: false    # 현재 SITL·실기체 모두 false
 ```
+
+> 현재 기본값에서 TRACK 은 추격만 한다. SITL 은 `/arms/hit` 수신 시 RTL 로 가고,
+> 실기체는 `looming_fire_enabled` 가 꺼져 있어 FIRE 로 들어가지 않는다.
 
 > 제어 게인(유도/PID/acro)은 [7.5](#75-유도제어-track--fire-상태에서-활성) 및
 > `control_params.yaml` 참고.
@@ -248,7 +250,7 @@ arms_video_node는 영상 소스에 따라 두 가지 모드로 동작한다.
 
 **실기체 모드**
 
-- FPV 수신기 → USB Video Capture 장치 (`/dev/video0`)
+- FPV 수신기 → USB Video Capture 장치 (`/dev/v4l/by-id/usb-MACROSIL_AV_TO_USB2.0-video-index0`)
 - `v4l2_camera`(C++) 노드로 프레임 수신 → `/arms/image_raw` 발행
 - 아날로그→USB 캡처 동글(MS210x/EasierCAP)은 프레임 간격을 stepwise 로
   보고해 `usb_cam` 이 포맷 열거에 실패한다. 그래서 `v4l2_camera` 를 사용.
@@ -267,7 +269,7 @@ arms_video_node는 영상 소스에 따라 두 가지 모드로 동작한다.
 # arms_video/config/video_params.yaml  (v4l2_camera 파라미터)
 /**:
   ros__parameters:
-    video_device: "/dev/video0"
+    video_device: "/dev/v4l/by-id/usb-MACROSIL_AV_TO_USB2.0-video-index0"
     pixel_format: "YUYV" # 캡처 동글은 YUYV만 출력
     image_size: [720, 480] # NTSC=720x480 / PAL=720x576
     output_encoding: "rgb8" # YUYV → rgb8 변환 발행
@@ -445,14 +447,14 @@ SITL:
 | 3   | throttle    | 0..1 → 172..1811                                          | RC_MAP_THROTTLE=3   |
 | 4   | yaw         | -1..1 → 172..1811 (auto: 992)                             | RC_MAP_YAW=4        |
 | 5   | arm switch  | disarm=172, arm=1811 (auto=상태머신, manual=arm 스위치)   | RC_MAP_ARM_SW=5     |
-| 6   | flight mode | ACRO=172(auto), Altitude=1811(manual)                     | RC_MAP_FLTMODE=6    |
+| 6   | flight mode | ACRO=172(auto), Stabilized=1811(manual/RTL)               | RC_MAP_FLTMODE=6    |
 | 7   | kill switch | 정상=172, kill=1811 (상태 머신 무관, FC가 직접 모터 차단) | RC_MAP_KILL_SW=7    |
 | 8   | (미사용)    | 172 고정                                                  | —                   |
 
 > - **CH6 flight mode**는 오퍼레이터 모드 스위치(joy buttons[2])와 1:1이다.
->   auto(영상유도)=PX4 **ACRO**(172, 각속도/자동수평 없음), manual(손제어)=PX4 **Altitude**(1811).
->   실기체는 `RC_MAP_FLTMODE=6` + `COM_FLTMODE*` 슬롯에서 **CH6 low 슬롯=ACRO, high 슬롯=Altitude**
->   로 설정. SITL 은 sitl_bridge 가 CH6 low 를 **ACRO 고정**으로 매핑한다
+>   auto(영상유도)=PX4 **ACRO**(172, 각속도/자동수평 없음), manual(손제어)=PX4 **Stabilized**(1811, 자동수평·고도유지 없음).
+>   실기체는 `RC_MAP_FLTMODE=6` + `COM_FLTMODE*` 슬롯에서 **CH6 low 슬롯=ACRO, high 슬롯=Stabilized**
+>   로 설정. SITL 은 sitl_bridge 가 CH6 low 를 **ACRO**, high 를 **Stabilized** 로 매핑한다
 >   (예전의 `autonomous_acro` / `control.acro_mode` 짝은 유효값이 하나뿐이라 둘 다 삭제됨).
 > - **CH5 arm**은 모드에 따라 소스가 다르다. **auto**: 스위치와 분리 — 상태머신 상태 기반
 >   (`control.auto_arm_states`, 기본 발사 TRACK 부터). **manual**: arm 스위치(buttons[1]) +
@@ -462,7 +464,7 @@ SITL:
 >   launch는 상태 머신 LOCK→TRACK 전이 트리거로만 쓰이고, CH8은 비워 둔다.
 
 CRSF 프레임 포맷: `[0xC8][24][0x16][22 bytes: 16ch × 11bit][CRC8-DVB-S2]`  
-전송 속도: 400000 baud (커스텀 baud, termios2 `BOTHER`. 실기체 UART에서 확정)
+전송 속도: 코드 기본값 400000 baud. **현재 실기체 오버레이는 `/dev/ttyUSB0` @ 115200** (`hw_overrides.yaml`). SITL 은 `/tmp/crsf_tx`.
 
 ### 7.3 auto / manual 모드
 
@@ -472,18 +474,17 @@ CRSF 프레임 포맷: `[0xC8][24][0x16][22 bytes: 16ch × 11bit][CRC8-DVB-S2]`
 - **auto (영상유도)**: 젯슨이 FPV 영상으로 **각속도** 명령 생성. PX4는 **ACRO** 모드(자동수평 없음).
   상태 스위치(buttons[1])는 **미션 상태(IDLE↔SEARCH)만** 제어하고, **arm(CH5)은 스위치와 분리**되어
   상태머신 상태로 컨트롤 노드가 결정한다.
-- **manual (손제어)**: 사람이 스틱으로 직접 조종. PX4는 **Altitude** 모드(손조종 편의).
+- **manual (손제어)**: 사람이 스틱으로 직접 조종. PX4는 **Stabilized** 모드(자동수평, 고도유지 없음, throttle 직결).
   arm은 arm 스위치(buttons[1])를 따름(재토글 안전장치 적용).
 
 | 모드   | PX4 flight mode | CH1-4 소스                                                                 | CH5 arm                                | buttons[1] 역할 |
 | ------ | --------------- | -------------------------------------------------------------------------- | -------------------------------------- | --------------- |
 | auto   | **ACRO**        | 유도(기본 추적/PN) → **각속도**(roll/pitch), throttle=추격상승, yaw rate 0 | **상태머신 상태 기반** (스위치와 분리) | IDLE↔SEARCH     |
-| manual | Altitude        | Mode2 스틱 패스스루 (아래 축 재배치)                                       | arm 스위치 (재토글 안전장치)           | ARM/DISARM      |
+| manual | Stabilized      | Mode2 스틱 패스스루 (아래 축 재배치)                                       | arm 스위치 (재토글 안전장치)           | ARM/DISARM      |
 
 > **자동 모드 = 스위치와 arm 분리**: 자동 모드에서 상태 스위치(buttons[1])는 미션 상태
 > (IDLE↔SEARCH)만 제어하고 FC arm(CH5)은 건드리지 않는다. arm 은 상태머신 상태로 컨트롤 노드가
-> 결정한다 — 기본은 **발사(TRACK)부터 무장**(`control.auto_arm_states`, 기본 `[TRACK, FIRE, RTL]`;
-> 나중에 SEARCH 등에서 arm 하려면 이 목록만 수정).
+> 결정한다 — 현재 yaml 은 `control.auto_arm_states = [SEARCH, LOCK, TRACK, FIRE, RTL]`.
 >
 > **재토글 안전장치 (자동·수동 공통)**: 모드 전환/부팅 직후 상태 스위치가 올라가 있어도 즉시
 > 적용되지 않게 하는 래치(`effective_arm = joy_arm_ && !require_arm_reset_`). `require_arm_reset_`
@@ -545,7 +546,7 @@ manual 모드 축→채널 매핑 (Mode2 조종기 → AETR 채널 순서):
    로 상승 → 표적을 향해 대각선 돌진.
 5. **CRSF 출력**: 각속도 명령 / `max_rate_dps`(400) → CH1/CH2.
    CH3=스로틀, CH4=중앙(yaw rate 0). PX4 ACRO 가 그 각속도로 직접 회전한다.
-6. **수동 모드**: PX4 **Altitude**, 스틱 패스스루 (FC 자동수평·고도유지).
+6. **수동 모드**: PX4 **Stabilized**, 스틱 패스스루 (FC 자동수평, 고도유지 없음).
 
 ### 7.6 sitl_bridge_node 동작 (SITL 전용)
 
@@ -556,7 +557,7 @@ CRSF serial (/tmp/crsf_rx)
         ├─ CH5 레벨 (arm 스위치) → 실제 armed 상태와 다르면 재전송
         │       MAV_CMD_COMPONENT_ARM_DISARM (arm/disarm)
         ├─ CH6 에지 → MAV_CMD_DO_SET_MODE
-        │       low(<1500)=ACRO(auto, 고정), high(≥1500)=Altitude(manual)
+        │       low(<1500)=ACRO(auto, 고정), high(≥1500)=Stabilized(manual)
         └─ CH1-4, CH7 → RC_CHANNELS_OVERRIDE (50Hz, UDP → PX4)
 ```
 
@@ -571,21 +572,25 @@ arms_control_node
   +-- [Subscribers]
   |     /arms/detections   (DetectionArray → 검출 + 비전 looming τ)
   |     /arms/command      (Joy → 조종 입력 + 버튼)
+  |     /arms/hit          (SITL 심판 접촉. hit_rtl_via_referee 이면 RTL)
+  |     /arms/reset        (SITL 실험 리셋 → IDLE)
   |
   +-- [Publishers]
-  |     /arms/mission_state   (MissionState, 30Hz)
+  |     /arms/mission_state   (MissionState, 50Hz)
   |     /arms/control_debug   (Vector3 — UI 화살표용. x,y = 각속도[deg/s], z = throttle)
   |     /arms/debug_looming   (Vector3 — x=τ, y=bbox크기, z=팽창률; τ 튜닝용, 구독 중에만 발행)
+  |     /arms/crsf_rx         (CrsfTelemetry — FC 텔레메트리)
+  |     /arms/crsf_tx         (Int16MultiArray — 송신 채널, 구독 중에만 발행)
   |
   +-- [Serial Output]
-  |     CRSF frames → crsf.port (30Hz)
+  |     CRSF frames → crsf.port (50Hz)
   |
   +-- [State Machine]
   |     evaluate detections → update state
   |     auto arm: effective_arm(ARM 스위치+재토글 래치) → IDLE → SEARCH
   |     launch button (joy buttons[3]) → LOCK→TRACK
-  |     비전 looming: τ=bbox크기/팽창률 < tau_fire_sec + 정렬 (TRACK) → FIRE
-  |       (거리센서·표적크기 무관. 3D 거리는 실기체 미지원이라 전면 제거)
+  |     비전 looming: looming_fire_enabled 일 때만 τ + 정렬 → FIRE
+  |       (현재 yaml 은 false. SITL 은 /arms/hit + hit_rtl_via_referee 로 RTL)
   |
   +-- [유도·제어]  (TRACK / FIRE 상태에서 활성)
   |     LOS(픽셀오차) → alpha-beta 필터 → 유도(기본 추적=PID / PN)
@@ -632,7 +637,7 @@ arms_control_node
 
 ```yaml
 servo:
-  enabled: false # 기본 off(SITL). 실기체는 hw_overrides.yaml 이 true 로 덮어씀
+  enabled: false # 기본 off(SITL). 현재 hw_overrides.yaml 도 false
   chip_path: "/sys/class/pwm/pwmchip0"
   channel: 0
   period_ns: 20000000 # 50Hz
@@ -651,7 +656,7 @@ arms_control 이 이걸 구독해 auto/manual 모드·arm·미션을 제어한�
 
 | 노드                                 | 환경   | 입력원                                             |
 | ------------------------------------ | ------ | -------------------------------------------------- |
-| `arms_command_hw_node` (C++)         | 실기체 | ESP32(ADS1115 짐벌 4축 + GPIO 스위치) → USB Serial |
+| `arms_command_hw_node` (C++)         | 실기체 | ESP32-S3 USB CDC (짐벌 ADC 4축 + GPIO 스위치) |
 | `arms_command_node` (Python tkinter) | SITL   | 화면 가상 조종기 (드래그 스틱 + 버튼)              |
 
 > **발행자는 한 노드뿐.** 둘 다 `/arms/command` 를 발행하므로 동시에 띄우면 레이스가 난다.
@@ -661,7 +666,7 @@ arms_control 이 이걸 구독해 auto/manual 모드·arm·미션을 제어한�
 
 ```
 axes[0] = yaw       (L-stick X)   스프링 중앙 복귀
-axes[1] = throttle  (L-stick Y)   놓아도 그 자리 유지 (SITL 기본 중앙=Altitude 호버)
+axes[1] = throttle  (L-stick Y)   놓아도 그 자리 유지 (SITL 기본 중앙=Stabilized 호버)
 axes[2] = roll      (R-stick X)   스프링 중앙 복귀
 axes[3] = pitch     (R-stick Y)   스프링 중앙 복귀
 
@@ -676,12 +681,12 @@ buttons[2] = MODE   buttons[3] = LAUNCH
 
 | 버튼       | 인덱스     | 종류       | auto 모드                                                 | manual 모드                       |
 | ---------- | ---------- | ---------- | --------------------------------------------------------- | --------------------------------- |
-| **MODE**   | buttons[2] | 레벨(토글) | 모드 자체 (auto) → CH6=ACRO                               | 모드 자체 (manual) → CH6=Altitude |
+| **MODE**   | buttons[2] | 레벨(토글) | 모드 자체 (auto) → CH6=ACRO                               | 모드 자체 (manual) → CH6=Stabilized |
 | **ARM**    | buttons[1] | 레벨(토글) | **미션 상태만** (IDLE↔SEARCH). CH5 arm 은 상태머신이 결정 | **CH5 arm 스위치**                |
 | **KILL**   | buttons[0] | 레벨(토글) | CH7 kill (FC 직접 모터 차단)                              | 동일                              |
 | **LAUNCH** | buttons[3] | 순간       | LOCK→TRACK 전이 트리거 (CRSF 채널로 안 나감)              | (무의미)                          |
 
-- **MODE**: 0=auto(영상유도, PX4 ACRO) / 1=manual(손제어, PX4 Altitude). CH6 flight mode 와 1:1.
+- **MODE**: 0=auto(영상유도, PX4 ACRO) / 1=manual(손제어, PX4 Stabilized). CH6 flight mode 와 1:1.
 - **LAUNCH**: 순간 눌림(약 300ms 만 1). LOCK 상태에서 눌러야 TRACK(발사)으로 넘어간다.
 - **KILL**: 상태·모드 무관 즉시 모터 차단(비상). **공중에서도 듣는다** — 실수로 누르지 말 것.
 
@@ -759,10 +764,10 @@ nodes:
   - sitl_bridge_node        (arms_control)   /tmp/crsf_rx → MAVLink UDP → PX4
   - arms_ui_node            (arms_ui)
   - arms_command_node       (arms_command)   tkinter GUI → /arms/command 발행
+  - panel                   (arms_sim)       튜닝/심판 콘솔
+  - referee                 (arms_sim)       표적 비행 + /arms/hit
 
-별도 실행:
-  YOLO 포함 검출(선택): docker compose -f docker-compose.laptop.yml up
-    (컨테이너의 arms_detection_node 가 YOLO 포함 → 호스트 노드와 중복 실행 금지)
+detection:=docker 일 때만 컨테이너를 띄운다. 호스트 노드와 동시에 띄우면 안 된다.
 
 # arms_control/launch/control_sitl.launch.py  (단독 실행용)
   arms_control_node + sitl_bridge_node
@@ -771,19 +776,20 @@ nodes:
 ### 9.2 실기체 런치
 
 ```
-# arms_bringup/launch/arms_full.launch.py
+# arms_bringup/launch/arms.launch.py
 
-nodes:
-  - arms_control_node  (arms_control)   상태머신 + PID + CRSF → /dev/ttyTHS1
-      파라미터: config/hw_overrides.yaml 오버레이 (crsf.port, servo.enabled,
-                sitl_auto_launch=false, 실기체 PID)
-  - arms_ui_node       (arms_ui)
+include / nodes:
+  - arms_video_node         (arms_video)     v4l2 → /arms/image_raw
+  - arms_command_hw_node    (arms_command)   ESP32-S3 USB CDC → /arms/command
+  - arms_control_node       (arms_control)   상태머신 + PID + CRSF → /dev/ttyUSB0 @ 115200
+      파라미터: control_params.yaml → hw_overrides.yaml → crsf_port 인자
+  - arms_ui_node            (arms_ui)
+  - ui_image_republish      (image_transport) /arms/ui_image → compressed
+  - flight_recorder         (arms_ui)        auto_save:=true 일 때만
 
-# arms_command/launch/command.launch.py  (별도 실행)
-  - arms_command_hw_node  (arms_command)  ESP32(ADS1115 + GPIO) USB Serial 수신 → /arms/command
-
-별도 실행:
-  docker compose -f docker-compose.jetson.yml up
+검출:
+  docker compose -f docker-compose.jetson.yml up -d
+  (런치가 start_detection:=true 이면 자동 기동. 기본 모델 /models/balloon_nano_v8.engine)
 
 # arms_control/launch/control.launch.py  (단독 실행용)
   arms_control_node only (control_params.yaml + hw_overrides.yaml 오버레이)
@@ -798,22 +804,23 @@ FPV Receiver (USB)          Gazebo Camera (SITL)
       v                             v
 arms_video_node  ──────────────────────────────────────
       |
-      | /arms/image_raw  [sensor_msgs/Image, 30Hz]
+      | /arms/image_raw  [sensor_msgs/Image]
       +──────────────────────────────> arms_ui_node (display)
       |
       v
-arms_detection_node  (Docker, HSV 후보 → ROI YOLO 검증 + KF 필터)
+arms_detection_node  (SITL 기본=호스트 YOLO, 실기체=Docker.
+                      HSV 후보 → ROI YOLO 검증 + KF 필터)
       |
       | /arms/detections  [arms_msgs/DetectionArray]
       +──────────────────────────────> arms_ui_node (overlay boxes)
       |
       v
-arms_control_node  (state machine + PID)
+arms_control_node  (state machine + PID, 기본 guidance_mode=0)
       |
-      | /arms/mission_state  [arms_msgs/MissionState, 30Hz]
+      | /arms/mission_state  [arms_msgs/MissionState, 50Hz]
       +──────────────────────────────> arms_ui_node (state display)
       |
-      | CRSF serial (30Hz)
+      | CRSF serial (50Hz)
       |   CH1: roll   CH2: pitch      CH3: throttle   CH4: yaw
       |   CH5: arm    CH6: flightmode CH7: kill        CH8: (미사용)
       |
@@ -821,17 +828,17 @@ arms_control_node  (state machine + PID)
       |    /tmp/crsf_tx → [socat] → /tmp/crsf_rx
       |         sitl_bridge_node
       |           ├─ CH5 레벨 → ARM/DISARM (MAVLink)
-      |           ├─ CH6 에지 → SET_MODE ACRO(low)/Altitude(high)
+      |           ├─ CH6 에지 → SET_MODE ACRO(low)/Stabilized(high)
       |           └─ CH1-4,7 → RC_CHANNELS_OVERRIDE (50Hz UDP)
-      |                              → PX4 (ACRO/Altitude)
+      |                              → PX4 (ACRO/Stabilized)
       |
       +─── 실기체 ─────────────────────────────────────────────
-           /dev/ttyTHS1 (UART 400000)
-                → ELRS TX module → [RF 433/868/915MHz]
-                       → ELRS RX → FC (CH6로 ACRO/Altitude 전환)
+           /dev/ttyUSB0 (USB-UART 115200)
+                → ELRS TX module → [RF]
+                       → ELRS RX → FC (CH6로 ACRO/Stabilized 전환)
                                      └─ ESC → Motors
 ```
 
 ---
 
-_Document version: 0.11 — 2026-09-06_
+_Document version: 0.12 — 2027-01-01_
